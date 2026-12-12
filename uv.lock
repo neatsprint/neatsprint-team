@@ -435,6 +435,7 @@ source = { editable = "." }
 dependencies = [
     { name = "alembic" },
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "neatsprint-lib" },
     { name = "uvicorn", extra = ["standard"] },
 ]
@@ -452,6 +453,7 @@ dev = [
 requires-dist = [
     { name = "alembic", specifier = ">=1.14.0,<2.0" },
     { name = "fastapi", specifier = ">=0.115.0,<1.0" },
+    { name = "httpx", specifier = ">=0.27.0,<1.0" },
     { name = "neatsprint-lib", git = "https://github.com/neatsprint/neatsprint-lib?rev=v0.6.2" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.32.0,<1.0" },
 ]

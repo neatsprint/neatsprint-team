@@ -4,7 +4,7 @@ import secrets
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse, Response
 from neatsprint_lib.auth import Principal, require_permission
 from neatsprint_lib.db import bind_tenant, get_session, get_tenant_session
@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from neatsprint_team.api.schemas import MemberAdd, TeamCreate, TeamUpdate
 from neatsprint_team.db.models import Team, TeamMember
+from neatsprint_team.services.ai_index import index_team
 
 router = APIRouter(prefix="/teams", tags=["teams"])
 internal_router = APIRouter(prefix="/internal", tags=["internal"])
@@ -71,7 +72,11 @@ async def list_teams(
 
 @router.post("", status_code=201, summary="Create a team")
 async def create_team(
-    payload: TeamCreate, principal: ManagePrincipal, request: Request, session: SessionDep
+    payload: TeamCreate,
+    principal: ManagePrincipal,
+    request: Request,
+    session: SessionDep,
+    background: BackgroundTasks,
 ) -> JSONResponse:
     team = Team(
         id=new_id(),
@@ -98,6 +103,7 @@ async def create_team(
         payload={"team_id": str(team.id), "name": team.name},
     )
     await session.commit()
+    await _index(background, request, principal.tenant_id, team, session)
     return JSONResponse(envelope(request, team_payload(team)), status_code=201)
 
 
@@ -109,6 +115,34 @@ async def read_team(
     return JSONResponse(envelope(request, team_payload(team)))
 
 
+async def _members(session: AsyncSession, tenant_id: UUID, team_id: UUID) -> list[TeamMember]:
+    rows = (
+        await session.execute(
+            select(TeamMember).where(
+                TeamMember.team_id == team_id, TeamMember.tenant_id == tenant_id
+            )
+        )
+    ).scalars()
+    return list(rows)
+
+
+async def _index(
+    background: BackgroundTasks,
+    request: Request,
+    tenant_id: UUID,
+    team: Team,
+    session: AsyncSession,
+) -> None:
+    members = await _members(session, tenant_id, team.id)
+    background.add_task(
+        index_team,
+        request.app.state.settings,
+        tenant_id=tenant_id,
+        team=team,
+        members=members,
+    )
+
+
 @router.patch("/{team_id}", summary="Update a team")
 async def update_team(
     team_id: UUID,
@@ -116,6 +150,7 @@ async def update_team(
     principal: ManagePrincipal,
     request: Request,
     session: SessionDep,
+    background: BackgroundTasks,
 ) -> JSONResponse:
     team = await _team(session, principal.tenant_id, team_id)
     await _can_manage(principal, team, "team:team:manage")
@@ -128,6 +163,7 @@ async def update_team(
     if payload.is_archived is not None:
         team.is_archived = payload.is_archived
     await session.commit()
+    await _index(background, request, principal.tenant_id, team, session)
     return JSONResponse(envelope(request, team_payload(team)))
 
 
@@ -165,6 +201,7 @@ async def add_member(
     principal: MemberPrincipal,
     request: Request,
     session: SessionDep,
+    background: BackgroundTasks,
 ) -> JSONResponse:
     team = await _team(session, principal.tenant_id, team_id)
     await _can_manage(principal, team, "team:member:manage")
@@ -188,6 +225,7 @@ async def add_member(
             payload={"team_id": str(team_id), "user_id": str(payload.user_id)},
         )
         await session.commit()
+    await _index(background, request, principal.tenant_id, team, session)
     return JSONResponse(
         envelope(request, {"team_id": str(team_id), "user_id": str(payload.user_id)}),
         status_code=201,
@@ -201,6 +239,7 @@ async def remove_member(
     principal: MemberPrincipal,
     request: Request,
     session: SessionDep,
+    background: BackgroundTasks,
 ) -> Response:
     team = await _team(session, principal.tenant_id, team_id)
     await _can_manage(principal, team, "team:member:manage")
@@ -215,6 +254,7 @@ async def remove_member(
             payload={"team_id": str(team_id), "user_id": str(user_id)},
         )
         await session.commit()
+    await _index(background, request, principal.tenant_id, team, session)
     return Response(status_code=204)
 
 
@@ -229,6 +269,81 @@ async def _service_guard(
 
 
 ServiceDep = Annotated[None, Depends(_service_guard)]
+
+
+@internal_router.get("/teams", summary="Internal paginated team facts")
+async def internal_teams(
+    tenant_id: UUID,
+    _: ServiceDep,
+    request: Request,
+    session: AdminSessionDep,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=100, ge=1, le=500),
+) -> JSONResponse:
+    bind_tenant(session, tenant_id)
+    teams = list(
+        (
+            await session.execute(
+                select(Team)
+                .where(Team.tenant_id == tenant_id)
+                .order_by(Team.created_at, Team.id)
+                .offset(offset)
+                .limit(limit)
+            )
+        ).scalars()
+    )
+    members: dict[UUID, list[dict[str, str]]] = {team.id: [] for team in teams}
+    if teams:
+        rows = (
+            await session.execute(
+                select(TeamMember).where(
+                    TeamMember.tenant_id == tenant_id,
+                    TeamMember.team_id.in_([team.id for team in teams]),
+                )
+            )
+        ).scalars()
+        for member in rows:
+            members[member.team_id].append(
+                {"user_id": str(member.user_id), "role_in_team": member.role_in_team}
+            )
+    return JSONResponse(
+        envelope(
+            request,
+            [
+                {
+                    "team_id": str(team.id),
+                    "name": team.name,
+                    "description": team.description,
+                    "lead_id": str(team.lead_id) if team.lead_id else None,
+                    "is_archived": team.is_archived,
+                    "members": members[team.id],
+                }
+                for team in teams
+            ],
+        )
+    )
+
+
+@internal_router.post("/teams/{team_id}/reindex", summary="Rebuild one team's AI document")
+async def internal_reindex_team(
+    team_id: UUID,
+    tenant_id: UUID,
+    _: ServiceDep,
+    request: Request,
+    session: AdminSessionDep,
+) -> JSONResponse:
+    bind_tenant(session, tenant_id)
+    team = await session.get(Team, team_id)
+    if team is None or team.tenant_id != tenant_id:
+        raise ApiError(404, "not_found", "Team not found.")
+    members = await _members(session, tenant_id, team_id)
+    await index_team(
+        request.app.state.settings,
+        tenant_id=tenant_id,
+        team=team,
+        members=members,
+    )
+    return JSONResponse(envelope(request, {"team_id": str(team_id), "indexed": True}))
 
 
 @internal_router.get("/teams/{team_id}/members", summary="Internal membership lookup")
