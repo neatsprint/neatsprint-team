@@ -18,6 +18,7 @@ from neatsprint_lib.events import run_relay
 from neatsprint_lib.logging import configure_logging
 
 from neatsprint_team.api.router import internal_router, router
+from neatsprint_team.api.tenancy_api import router as tenancy_router
 from neatsprint_team.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -109,6 +110,7 @@ async def ping() -> dict[str, str]:
 
 app.include_router(router, prefix="/api/v1")
 app.include_router(internal_router)
+app.include_router(tenancy_router)
 
 
 @app.get("/", include_in_schema=False)
