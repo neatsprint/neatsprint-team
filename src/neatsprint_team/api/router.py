@@ -4,6 +4,7 @@ import secrets
 from typing import Annotated
 from uuid import UUID
 
+import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse, Response
 from neatsprint_lib.auth import Principal, require_permission
@@ -364,6 +365,52 @@ async def internal_members(
     return JSONResponse(envelope(request, {"user_ids": [str(item) for item in rows]}))
 
 
+async def _non_owner_user_ids(
+    request: Request, tenant_id: UUID, user_ids: set[UUID]
+) -> set[UUID]:
+    """Remove tenant owners from another person's team scope (fail closed)."""
+    if not user_ids:
+        return user_ids
+    settings = request.app.state.settings
+    token = settings.bootstrap_token or settings.service_token
+    if not token:
+        raise ApiError(
+            503, "dependency_unavailable", "User role lookup is not configured."
+        )
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            response = await client.post(
+                f"{settings.iam_internal_url}/internal/users/lookup",
+                json={"tenant_id": str(tenant_id), "user_ids": [str(item) for item in user_ids]},
+                headers={"X-Bootstrap-Token": token},
+            )
+    except httpx.HTTPError as exc:
+        raise ApiError(
+            503, "dependency_unavailable", "Could not resolve team user roles right now."
+        ) from exc
+    if response.status_code != 200:
+        raise ApiError(
+            503, "dependency_unavailable", "Could not resolve team user roles right now."
+        )
+    payload = response.json()
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        raise ApiError(
+            503, "dependency_unavailable", "Could not resolve team user roles right now."
+        )
+    owners: set[UUID] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        roles = row.get("roles")
+        if isinstance(roles, list) and "OWNER" in roles:
+            try:
+                owners.add(UUID(str(row.get("id"))))
+            except ValueError:
+                continue
+    return user_ids - owners
+
+
 @internal_router.get(
     "/users/{user_id}/scope", summary="Internal team scope for a user"
 )
@@ -397,6 +444,8 @@ async def internal_user_scope(
                 )
             ).scalars()
         )
+    others = await _non_owner_user_ids(request, tenant_id, user_ids - {user_id})
+    user_ids = {user_id} | others
     return JSONResponse(
         envelope(
             request,
